@@ -209,6 +209,10 @@ Run each under a wall timeout of at most 120 s, each kernel binary alone in a
 container with `--device /dev/fuse --cap-add SYS_ADMIN --security-opt
 apparmor=unconfined`, as the removed nightly CI lane did.
 
+## No-FUSE ordinary directory
+
+Where `/dev/fuse` and `SYS_ADMIN` are absent there is no kernel route. [`tools/layerfs_nofuse.py`](../../../../tools/layerfs_nofuse.py) stands in with two calls of the existing CLI: `checkout` runs `project export` into a folder and saves `.layerfs-nofuse.json` (the Branch, the base Commit, and each path's kind, mode, file SHA-256 or link target); `commit` compares the folder with it and sends one `file apply --expected <base>`, so a moved head refuses the whole change. Regular files and directories only; an existing symlink may be kept or removed, never created or retargeted. Tests: `python3 -m unittest tools/test_layerfs_nofuse.py` (no kernel, no network).
+
 ## Pages
 
 | Page | What it covers |
