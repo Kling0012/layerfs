@@ -274,6 +274,37 @@ class CommitFlowTest(CommandTest):
         self.assertTrue(os.path.lexists(os.path.join(self.root, nf.JOURNAL)))  # never replayed; sync clears it
         self.assertEqual(read(self.root, "a"), "2")
 
+    def test_second_commit_never_overwrites_what_the_first_one_landed_on(self):
+        # c1 -> theirs (changes a, d/x) -> ours (changes b): base moves past `theirs`, the folder does not
+        write(self.root, "b", "1")
+        write(self.root, "d/x", "1")
+        self.seed()
+        write(self.root, "b", "mine")
+        calls = []
+
+        def fake(argv):
+            calls.append(argv[1:3])
+            if argv[1:3] == ["file", "apply"]:
+                base = argv[argv.index("--unchanged-since") + 1]
+                return {"commit": "ours" if base == "c1" else "ours2", "parent": "theirs" if base == "c1" else base}
+            self.assertEqual(argv[1:7], ["commit", "diff", "p", "theirs", "--from", "c1"])
+            if "--cursor" not in argv:
+                return {"items": [{"path": "/a", "change": "modified"}, {"path": "/b2", "change": "mtime"}],
+                        "next_cursor": "n"}
+            return {"items": [{"path": "/d/x", "change": "removed"}]}
+
+        with mock.patch.object(nf, "run_layerfs", side_effect=fake):
+            nf.commit(self.args)
+            self.assertEqual(nf.load_meta(self.root)["unseen"], ["a", "d/x"])
+            calls.clear()
+            write(self.root, "a", "2")
+            with self.assertRaisesRegex(nf.NofuseError, "sync"):
+                nf.commit(self.args)
+            self.assertEqual(calls, [])
+            write(self.root, "a", "1")
+            write(self.root, "b", "again")  # a path nobody else touched still goes
+            self.assertEqual(nf.commit(self.args)["status"], "committed")
+
     def test_symlink_commit_rejected_without_apply(self):
         self.seed()
         os.symlink("a", os.path.join(self.root, "new"))

@@ -303,9 +303,38 @@ def recover(args, root, meta):
         raise NofuseError(
             f"{JOURNAL} found and the Branch head differs from this directory, so an earlier "
             "commit may or may not have been published; run `sync`, then `commit`")
-    save_meta(root, {**meta, "base": head, "entries": entries})
+    save_meta(root, {**meta, "base": head, "entries": entries, "unseen": []})
     _clear_journal(root)
     return {"status": "recovered", "commit": head}
+
+
+def _paths_between(args, project, old, new):
+    """The paths whose content, kind or mode differs from Commit `old` to Commit `new`."""
+    paths, cursor = [], None
+    while True:
+        out = run_layerfs([args.layerfs, "commit", "diff", project, new, "--from", old, "--limit", "1000",
+                           *(["--cursor", cursor] if cursor else []), "--json", *_caller(args)])
+        paths += [item["path"].lstrip("/") for item in out["items"] if item.get("change") != "mtime"]
+        cursor = out.get("next_cursor")
+        if not cursor:
+            return paths
+
+
+def _refuse_unseen(meta, new):
+    """Refuse a change to a path that someone else changed and this directory has not taken in.
+
+    The last commit moved `base` past those changes, so `--unchanged-since`
+    alone would let this one overwrite them.
+    """
+    unseen = meta.get("unseen") or []
+    if not unseen:
+        return
+    old = meta["entries"]
+    changed = [rel for rel in set(old) | set(new) if sig(old.get(rel)) != sig(new.get(rel))]
+    hit = sorted({u for u in unseen for c in changed
+                  if u == c or u.startswith(c + "/") or c.startswith(u + "/")})
+    if hit:
+        raise NofuseError("someone else changed this too; run `sync` first: " + ", ".join(hit[:5]))
 
 
 def commit(args):
@@ -314,6 +343,8 @@ def commit(args):
     if os.path.lexists(_journal_path(root)):
         return recover(args, root, meta)
     new = scan(root, meta["entries"], meta["exclude"])
+
+    _refuse_unseen(meta, new)
 
     def read(rel):
         fd = os.open(os.path.join(root, rel), os.O_RDONLY | os.O_NOFOLLOW)
@@ -331,12 +362,15 @@ def commit(args):
         save_meta(root, {"old_base": meta["base"], "entries": new}, JOURNAL)
         # any failure keeps the journal: even a nonzero exit may have published, so `commit` reconciles or `sync` clears it
         out = run_layerfs([args.layerfs, "file", "apply", meta["project"], meta["branch"],
-                           "--unchanged-since", meta["base"], "--from", plan, "--json",
+                           "--unchanged-since", meta["base"], "--from", plan, "--json", "--detail",
                            *_caller(args), "-m", args.message])
     finally:
         os.unlink(plan)
     base = out.get("commit") or _head(args, meta["project"], meta["branch"])
-    save_meta(root, {**meta, "base": base, "entries": new})
+    unseen = set(meta.get("unseen") or [])
+    if out.get("parent") and out["parent"] != meta["base"]:  # it landed on top of someone else's commits
+        unseen.update(_paths_between(args, meta["project"], meta["base"], out["parent"]))
+    save_meta(root, {**meta, "base": base, "entries": new, "unseen": sorted(unseen)})
     _clear_journal(root)
     return {"status": "committed", "commit": base, "changes": count}
 
@@ -445,7 +479,7 @@ def sync(args):
             st = os.lstat(os.path.join(root, rel))
             entry.update(size=st.st_size, mtime_ns=st.st_mtime_ns)
         entries[rel] = entry
-    save_meta(root, {**meta, "base": head, "entries": entries})
+    save_meta(root, {**meta, "base": head, "entries": entries, "unseen": []})
     _clear_journal(root)  # the journal's base is superseded
     conflicts.sort()
     return {"status": "conflicts" if conflicts else "synced", "base": head, "conflicts": conflicts}
